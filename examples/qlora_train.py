@@ -52,6 +52,25 @@ def auto_max_memory(headroom_gib: int = 2, cpu_budget: str = "20GiB"):
     return mm
 
 
+def configure_sdp_backends():
+    """If any visible GPU is pre-Ampere (sm < 80), disable FlashAttention SDPA.
+
+    FA2 hard-errors on Turing (TITAN RTX, T4, etc.); PyTorch otherwise picks it
+    by default. We fall back to math + mem-efficient SDPA so mixed-arch pools
+    with one Turing card don't crash at first forward pass.
+    """
+    pre_ampere = False
+    for i in range(torch.cuda.device_count()):
+        if torch.cuda.get_device_properties(i).major < 8:
+            pre_ampere = True
+            break
+    if pre_ampere:
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+        torch.backends.cuda.enable_math_sdp(True)
+        print("[train] pre-Ampere GPU detected — FlashAttention SDPA disabled")
+
+
 def load_local_jsonl(path: Path) -> Dataset:
     rows = []
     with open(path, encoding="utf-8") as f:
@@ -78,7 +97,10 @@ def main():
     ap.add_argument("--lora-dropout", type=float, default=0.05)
     ap.add_argument("--target-modules", default="q_proj,k_proj,v_proj,o_proj",
                     help="Comma-separated module names for LoRA injection")
-    ap.add_argument("--max-seq-length", type=int, default=4096)
+    ap.add_argument("--max-seq-length", type=int, default=2048,
+                    help="Tokens per training sequence. Default 2048 is safe across "
+                         "12 GiB cards for ~30B-class models (vocab up to ~250k). "
+                         "Push higher only if your smallest card is 24 GiB+.")
     ap.add_argument("--per-device-batch-size", type=int, default=1)
     ap.add_argument("--gradient-accumulation", type=int, default=16)
     ap.add_argument("--headroom-gib", type=int, default=2,
@@ -130,6 +152,7 @@ def main():
         bnb_4bit_use_double_quant=True,
         llm_int8_enable_fp32_cpu_offload=True,
     )
+    configure_sdp_backends()
     mm = auto_max_memory(headroom_gib=args.headroom_gib)
     print(f"[train] loading student 4-bit, max_memory={mm}")
     model = AutoModelForCausalLM.from_pretrained(

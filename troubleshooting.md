@@ -159,6 +159,31 @@ print(devices_in_use)
 
 **Fix:** none needed for QLoRA training (LoRA adapter absorbs the noise — final converged weights are equivalent within standard training-noise tolerance). For inference where bit-exact reproducibility matters, pin to a single architecture for the inference path.
 
+## `RuntimeError: FlashAttention only supports Ampere GPUs or newer`
+
+**Symptom:** model load succeeds, but the first forward pass dies with the message above, and the stack ends inside `torch.nn.functional.scaled_dot_product_attention`.
+
+**Cause:** PyTorch's SDPA dispatcher prefers FlashAttention 2, which has no kernels for pre-Ampere SM (Turing sm_75, Volta sm_70, etc.). If your mixed-arch pool includes a Turing card (TITAN RTX, T4, RTX 20-series) alongside newer hardware, FA2 dispatches and hard-errors.
+
+**Fix:** disable FlashAttention SDPA before the first forward pass.
+
+```python
+import torch
+torch.backends.cuda.enable_flash_sdp(False)
+torch.backends.cuda.enable_mem_efficient_sdp(True)
+torch.backends.cuda.enable_math_sdp(True)
+```
+
+`qlora_train.py` does this automatically via `configure_sdp_backends()` when it detects any GPU with `prop.major < 8`. Performance impact is small for QLoRA training because gradient checkpointing dominates the activation budget anyway.
+
+## `OutOfMemoryError` inside `cross_entropy` at `--max-seq-length 4096`
+
+**Symptom:** training enters the first few steps, then OOMs on the smallest GPU while computing the loss. Trace ends in `torch.nn.functional.cross_entropy` or `loss.backward()`.
+
+**Cause:** the loss tensor is shape `(batch × seq × vocab)`. Modern 30B-class models have vocabularies up to 250k tokens, so at `seq=4096` the materialized logits + loss buffer can spike 4-8 GiB on a single card — enough to evict the activation reserve on a 12 GiB GPU.
+
+**Fix:** drop `--max-seq-length` to 2048 (the new default in `qlora_train.py`). Only push higher if your smallest GPU has 24 GiB+ headroom. Alternative: use a model with a smaller vocab (~32k-128k).
+
 ## Reporting issues
 
 If you hit something not covered here, please open a GitHub issue with:
