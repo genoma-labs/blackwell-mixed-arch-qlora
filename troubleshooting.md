@@ -184,6 +184,27 @@ torch.backends.cuda.enable_math_sdp(True)
 
 **Fix:** drop `--max-seq-length` to 2048 (the new default in `qlora_train.py`). Only push higher if your smallest GPU has 24 GiB+ headroom. Alternative: use a model with a smaller vocab (~32k-128k).
 
+If you need the longer sequence length and your pool is **heterogeneous** (e.g. one 24 GiB card + several 12 GiB cards), the better fix is to control *which* card holds the loss spike — see the next section. Cutting the sequence length also silently drops every training example longer than the cap, which can be most of an agentic / long-context corpus.
+
+## `cross_entropy` OOM on a heterogeneous pool, even at moderate seq length
+
+**Symptom:** training OOMs at the *same step number* on every run (deterministic), always on one of the smaller GPUs, inside `cross_entropy` / `dequantize_4bit`. Raising per-GPU headroom doesn't help. Higher LoRA rank (e.g. `r=128`) makes it appear where `r=64` was fine.
+
+**Cause:** the loss tensor materializes on whichever GPU holds the **`lm_head`** (the final projection to vocab). `device_map="auto"` places modules in CUDA-index order, so the `lm_head` — the *last* module — lands on the *last-filled* GPU. In a mixed pool that's often a small card. The OOM is deterministic because the dataset shuffle is seeded, so the same long sequence hits the same step each run. A larger LoRA rank adds gradient/optimizer state on that card and tips it over.
+
+**Fix:** make sure the **largest-VRAM GPU is filled last**, so the `lm_head` and its loss spike land on the card with the most headroom. Two ways:
+
+1. **Reorder the visible devices** so the big card has the highest index. This must be set *before* CUDA initializes (i.e. before `import torch` does any CUDA work — easiest as an env var at launch):
+
+   ```bash
+   # pool is [gpu0=12G, gpu1=24G, gpu2=12G]; put the 24G card last
+   CUDA_VISIBLE_DEVICES=0,2,1 python qlora_train.py ...
+   ```
+
+2. **Starve the small cards** in `max_memory` so the model tail spills onto the big card. Give each small card a cap whose sum is *below* the 4-bit model footprint; the remainder (incl. `lm_head`) then has to go on the big card. `qlora_train.py`'s `--headroom-gib` raises the reserve on every card; for fine control, pass an explicit `max_memory` dict.
+
+Combine both for the tightest fits: reorder so the big card is last *and* cap the small cards low enough that the tail reaches it. This keeps full sequence length and the complete corpus while moving only the memory-heavy op.
+
 ## Reporting issues
 
 If you hit something not covered here, please open a GitHub issue with:

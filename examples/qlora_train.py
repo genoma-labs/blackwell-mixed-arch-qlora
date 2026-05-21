@@ -71,6 +71,24 @@ def configure_sdp_backends():
         print("[train] pre-Ampere GPU detected — FlashAttention SDPA disabled")
 
 
+def warn_if_big_card_not_last():
+    """On a heterogeneous pool, the lm_head (and its cross-entropy loss spike)
+    lands on the last-filled GPU. If the largest-VRAM card isn't last, that spike
+    hits a smaller card and can OOM — see troubleshooting.md. We can't reorder
+    devices here (CUDA is already initialized), so we just advise the env var.
+    """
+    n = torch.cuda.device_count()
+    if n < 2:
+        return
+    vram = [torch.cuda.get_device_properties(i).total_memory for i in range(n)]
+    biggest = max(range(n), key=lambda i: vram[i])
+    if biggest != n - 1 and max(vram) - min(vram) > 2 * (1024 ** 3):
+        order = [i for i in range(n) if i != biggest] + [biggest]
+        print(f"[train] WARN: largest GPU is index {biggest}, not last. The lm_head "
+              f"loss spike will land on GPU {n - 1}. For tight fits, relaunch with "
+              f"CUDA_VISIBLE_DEVICES={','.join(map(str, order))} so the big card is last.")
+
+
 def load_local_jsonl(path: Path) -> Dataset:
     rows = []
     with open(path, encoding="utf-8") as f:
@@ -153,6 +171,7 @@ def main():
         llm_int8_enable_fp32_cpu_offload=True,
     )
     configure_sdp_backends()
+    warn_if_big_card_not_last()
     mm = auto_max_memory(headroom_gib=args.headroom_gib)
     print(f"[train] loading student 4-bit, max_memory={mm}")
     model = AutoModelForCausalLM.from_pretrained(
