@@ -1,0 +1,15 @@
+# Install via setup.sh — this file is for reference / pip resolution only.
+# PyTorch is intentionally NOT pinned here because it must come from the cu128
+# nightly index URL (see setup.sh). Pip cannot represent that in requirements.txt
+# without an --index-url directive which doesn't compose well with mixed indexes.
+#
+# Bitsandbytes 0.49.2+ is critical (sm_120 kernel support); older versions silent-fail
+# on Blackwell.
+
+bitsandbytes>=0.49.2
+transformers>=4.45
+accelerate>=1.0
+peft>=0.13
+datasets>=3.0
+sentencepiece
+safetensors
