@@ -36,10 +36,10 @@ offload). Per-token latency in that layout is **projected ~100–300 ms/token at
 (comparable to a single 24 GB+ card) — *projected, not timed in this run*; the CPU-offload 22.81 s
 above is the conservative floor caused by the tight cap, not the production number.
 
-## ⚠️ Critical caveat: Blackwell holds weights, but cannot run the training/loss kernels
+## ⚠️ Caveat: Blackwell loss-path kernels (version-dependent — see 2026-06-14 update below)
 
-The validation above covers **weight load + forward logits**. A full *training* run (Qwen3.6-27B,
-LoRA r=64, chunked-CE) exposed a hard limit:
+The validation above covers **weight load + forward logits**. On the original stack, a full
+*training* run (Qwen3.6-27B, LoRA r=64, chunked-CE) exposed a hard limit:
 
 > When a compute kernel dispatches onto the 5070 (sm_120) — specifically the `lm_head` matmul and
 > the `cross_entropy` in the loss path — it errors:
@@ -50,11 +50,28 @@ LoRA r=64, chunked-CE) exposed a hard limit:
 - Blackwell is usable as a **VRAM extender for weights + activations** in a mixed pool.
 - The **trainable + loss path (`lm_head`, `cross_entropy`, optimizer step) must live on the
   Ampere/Ada cards.** Place `lm_head` on the largest non-Blackwell GPU.
-- A **pure-Blackwell stack (e.g. 4× 5070) will not train this way** until torch ships sm_120
-  binaries (or every op is PTX-JIT'd). Pair Blackwell with ≥1 Ampere/Ada card and pin the loss
-  path there — or simply exclude Blackwell from the `device_map` for the SFT.
+- On the stack where this was first seen, a **pure-Blackwell stack (e.g. 4× 5070) could not train
+  this way** — the workaround was to pair Blackwell with ≥1 Ampere/Ada card and pin the loss path
+  there (or exclude Blackwell from the `device_map` for the SFT).
 
 This does **not** affect inference (forward-only) or using Blackwell purely to hold weights.
+
+### Update 2026-06-14 — re-tested under torch 2.10.0+cu128 (the caveat is version-dependent)
+
+The limit above is **torch-version-dependent and appears resolved on current cu128 nightlies.**
+Direct minimal repro on an RTX 5070 (sm_120) with **torch 2.10.0+cu128**:
+
+```
+lm_head matmul + cross_entropy (fp16):  OK   loss=291.6
+lm_head matmul + cross_entropy (bf16):  OK   loss=223.8
+backward (fp16):                        OK   grad_norm=31.8
+```
+
+No "no kernel image" — the `lm_head` / `cross_entropy` / backward kernels now run on sm_120. So
+pure-Blackwell training may be viable on current cu128; **verify against your own torch build**, and
+re-confirm the full *4-bit-quantized* training path before relying on it (the repro above uses plain
+tensors, not bnb 4-bit). A mixed-arch loader may still pin the loss path to an Ampere/Ada card as a
+conservative default.
 
 ## Reproduce
 
